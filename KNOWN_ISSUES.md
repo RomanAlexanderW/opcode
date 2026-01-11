@@ -21,11 +21,14 @@ This document tracks known issues and technical debt identified during a compreh
 **Impact:** Claude Code sessions keep running untracked
 **Recommended Fix:** Add process cleanup on startup to scan for and kill orphaned processes
 
-### 2. Database Mutex Contention
+### 2. Database Mutex Contention (Resolved)
 **Location:** `src-tauri/src/commands/agents.rs`
-**Issue:** Multiple `Mutex<Connection>` guards held simultaneously
-**Impact:** Potential deadlocks or contention under high load
-**Recommended Fix:** Add connection pooling or use read-only connections for queries
+**Previous Issue:** Multiple `Mutex<Connection>` guards held simultaneously
+**Resolution:** Implemented r2d2 connection pooling with:
+- Pool of up to 10 connections with 2 kept idle for fast access
+- WAL mode enabled for better concurrent read/write performance
+- Each command now gets its own pooled connection, eliminating mutex contention
+- Connections automatically returned to pool when dropped
 
 ### 3. MCP CLI Parsing Brittleness
 **Location:** `src-tauri/src/commands/mcp.rs:393`
@@ -84,11 +87,14 @@ OpCode is a GUI wrapper for Claude Code, which needs to access user projects any
 **Impact:** Technical debt, hard to maintain
 **Recommended Fix:** Split into sub-components (PromptTextarea, ModelSelector, FileMentionPicker, etc.)
 
-### 9. Unbounded Checkpoint Storage
+### 9. Unbounded Checkpoint Storage (Resolved)
 **Location:** `src-tauri/src/checkpoint/`
-**Issue:** No automatic cleanup of old checkpoints
-**Impact:** Disk usage grows unbounded
-**Recommended Fix:** Implement retention policy (keep last N checkpoints per session)
+**Previous Issue:** No automatic cleanup of old checkpoints
+**Resolution:** Implemented retention policy in checkpoint manager:
+- Configurable maximum checkpoints per session (default: 50)
+- Auto-cleanup after each checkpoint creation
+- Oldest checkpoints removed when limit exceeded
+- Retention settings exposed in UI
 
 ### 10. Image Crate Version Pin (Resolved)
 **Location:** `src-tauri/Cargo.toml`
@@ -109,7 +115,6 @@ OpCode is a GUI wrapper for Claude Code, which needs to access user projects any
 ### Medium-term
 1. Consolidate state management (Zustand vs local state)
 2. Refactor large components (FloatingPromptInput, ClaudeCodeSession)
-3. Add checkpoint retention policy
 
 ### Long-term
 1. Implement proper MCP JSON protocol instead of CLI parsing

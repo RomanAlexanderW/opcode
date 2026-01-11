@@ -49,7 +49,7 @@ pub struct QueryResult {
 /// List all tables in the database
 #[tauri::command]
 pub async fn storage_list_tables(db: State<'_, AgentDb>) -> Result<Vec<TableInfo>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Query for all tables
     let mut stmt = conn
@@ -114,7 +114,7 @@ pub async fn storage_read_table(
     pageSize: i64,
     searchQuery: Option<String>,
 ) -> Result<TableData, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Validate table name to prevent SQL injection
     if !is_valid_table_name(&conn, &tableName)? {
@@ -236,7 +236,7 @@ pub async fn storage_update_row(
     primaryKeyValues: HashMap<String, JsonValue>,
     updates: HashMap<String, JsonValue>,
 ) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Validate table name
     if !is_valid_table_name(&conn, &tableName)? {
@@ -294,7 +294,7 @@ pub async fn storage_delete_row(
     tableName: String,
     primaryKeyValues: HashMap<String, JsonValue>,
 ) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Validate table name
     if !is_valid_table_name(&conn, &tableName)? {
@@ -338,7 +338,7 @@ pub async fn storage_insert_row(
     tableName: String,
     values: HashMap<String, JsonValue>,
 ) -> Result<i64, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Validate table name
     if !is_valid_table_name(&conn, &tableName)? {
@@ -382,7 +382,7 @@ pub async fn storage_execute_sql(
     db: State<'_, AgentDb>,
     query: String,
 ) -> Result<QueryResult, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Check if it's a SELECT query
     let is_select = query.trim().to_uppercase().starts_with("SELECT");
@@ -453,7 +453,7 @@ pub async fn storage_reset_database(app: AppHandle) -> Result<(), String> {
     {
         // Drop all existing tables within a scoped block
         let db_state = app.state::<AgentDb>();
-        let conn = db_state.0.lock().map_err(|e| e.to_string())?;
+        let conn = db_state.get_conn()?;
 
         // Disable foreign key constraints temporarily to allow dropping tables
         conn.execute("PRAGMA foreign_keys = OFF", [])
@@ -474,20 +474,63 @@ pub async fn storage_reset_database(app: AppHandle) -> Result<(), String> {
         // Connection is automatically dropped at end of scope
     }
 
-    // Re-initialize the database which will recreate all tables empty
-    let new_conn = init_database(&app).map_err(|e| format!("Failed to reset database: {}", e))?;
-
-    // Update the managed state with the new connection
+    // Recreate tables using existing connection pool
     {
         let db_state = app.state::<AgentDb>();
-        let mut conn_guard = db_state.0.lock().map_err(|e| e.to_string())?;
-        *conn_guard = new_conn;
-    }
+        let conn = db_state.get_conn()?;
 
-    // Run VACUUM to optimize the database
-    {
-        let db_state = app.state::<AgentDb>();
-        let conn = db_state.0.lock().map_err(|e| e.to_string())?;
+        // Recreate agents table
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS agents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL,
+                system_prompt TEXT NOT NULL,
+                default_task TEXT,
+                model TEXT NOT NULL DEFAULT 'sonnet',
+                enable_file_read BOOLEAN NOT NULL DEFAULT 1,
+                enable_file_write BOOLEAN NOT NULL DEFAULT 1,
+                enable_network BOOLEAN NOT NULL DEFAULT 0,
+                hooks TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+            [],
+        ).map_err(|e| format!("Failed to recreate agents table: {}", e))?;
+
+        // Recreate agent_runs table
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS agent_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id INTEGER NOT NULL,
+                agent_name TEXT NOT NULL,
+                agent_icon TEXT NOT NULL,
+                task TEXT NOT NULL,
+                model TEXT NOT NULL,
+                project_path TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                pid INTEGER,
+                process_started_at TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                completed_at TEXT,
+                FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
+            )",
+            [],
+        ).map_err(|e| format!("Failed to recreate agent_runs table: {}", e))?;
+
+        // Recreate app_settings table
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+            [],
+        ).map_err(|e| format!("Failed to recreate app_settings table: {}", e))?;
+
+        // Run VACUUM to optimize the database
         conn.execute("VACUUM", []).map_err(|e| e.to_string())?;
     }
 
@@ -525,6 +568,3 @@ fn json_to_sql_value(value: &JsonValue) -> Result<Box<dyn rusqlite::ToSql>, Stri
         _ => Err("Unsupported value type".to_string()),
     }
 }
-
-/// Initialize the agents database (re-exported from agents module)
-use super::agents::init_database;

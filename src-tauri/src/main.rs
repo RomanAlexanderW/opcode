@@ -45,7 +45,7 @@ use commands::usage::{
     get_session_stats, get_usage_by_date_range, get_usage_details, get_usage_stats,
 };
 use process::ProcessRegistryState;
-use std::sync::Mutex;
+// Mutex removed - using r2d2 connection pool for AgentDb
 use tauri::Manager;
 
 #[cfg(target_os = "macos")]
@@ -59,13 +59,13 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
-            // Initialize agents database
-            let conn = init_database(&app.handle()).expect("Failed to initialize agents database");
+            // Initialize agents database with connection pooling
+            let pool = init_database(&app.handle()).expect("Failed to initialize agents database");
+            let db = AgentDb(pool);
 
             // Load and apply proxy settings from the database
             {
-                let db = AgentDb(Mutex::new(conn));
-                let proxy_settings = match db.0.lock() {
+                let proxy_settings = match db.get_conn() {
                     Ok(conn) => {
                         // Directly query proxy settings from the database
                         let mut settings = commands::proxy::ProxySettings::default();
@@ -116,9 +116,8 @@ fn main() {
                 apply_proxy_settings(&proxy_settings);
             }
 
-            // Re-open the connection for the app to manage
-            let conn = init_database(&app.handle()).expect("Failed to initialize agents database");
-            app.manage(AgentDb(Mutex::new(conn)));
+            // Manage the database pool
+            app.manage(db);
 
             // Initialize checkpoint state
             let checkpoint_state = CheckpointState::new();

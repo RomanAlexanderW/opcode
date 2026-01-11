@@ -2,8 +2,10 @@ use anyhow::Result;
 use chrono;
 use dirs;
 use log::{debug, error, info, warn};
+use r2d2::{Pool, PooledConnection};
+use r2d2_sqlite::SqliteConnectionManager;
 use reqwest;
-use rusqlite::{params, Connection, Result as SqliteResult};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::io::{BufRead, BufReader};
@@ -92,8 +94,22 @@ pub struct AgentData {
     pub hooks: Option<String>,
 }
 
-/// Database connection state
-pub struct AgentDb(pub Mutex<Connection>);
+/// Database connection pool for concurrent access.
+/// Uses r2d2 connection pooling to eliminate mutex contention under high load.
+/// Each command gets its own connection from the pool, which is automatically
+/// returned when the connection goes out of scope.
+pub struct AgentDb(pub Pool<SqliteConnectionManager>);
+
+impl AgentDb {
+    /// Get a connection from the pool.
+    /// Connections are automatically returned to the pool when dropped.
+    /// This eliminates mutex contention issues that occurred with single-connection design.
+    pub fn get_conn(&self) -> Result<PooledConnection<SqliteConnectionManager>, String> {
+        self.0
+            .get()
+            .map_err(|e| format!("Failed to get database connection from pool: {}", e))
+    }
+}
 
 /// Real-time JSONL reading and processing functions
 impl AgentRunMetrics {
@@ -221,7 +237,7 @@ pub async fn get_agent_run_with_metrics(run: AgentRun) -> AgentRunWithMetrics {
 }
 
 /// Initialize the agents database
-pub fn init_database(app: &AppHandle) -> SqliteResult<Connection> {
+pub fn init_database(app: &AppHandle) -> Result<Pool<SqliteConnectionManager>, String> {
     let app_dir = app
         .path()
         .app_data_dir()
@@ -229,7 +245,19 @@ pub fn init_database(app: &AppHandle) -> SqliteResult<Connection> {
     std::fs::create_dir_all(&app_dir).expect("Failed to create app data dir");
 
     let db_path = app_dir.join("agents.db");
-    let conn = Connection::open(db_path)?;
+
+    // Create connection manager for SQLite
+    let manager = SqliteConnectionManager::file(&db_path);
+
+    // Build pool with configuration optimized for desktop app workloads
+    let pool = Pool::builder()
+        .max_size(10) // Maximum concurrent connections
+        .min_idle(Some(2)) // Keep 2 connections ready
+        .connection_timeout(std::time::Duration::from_secs(30))
+        .build(manager).map_err(|e| e.to_string())?;
+
+    // Get a connection from the pool to initialize the schema
+    let conn = pool.get().expect("Failed to get connection for schema initialization");
 
     // Create agents table
     conn.execute(
@@ -248,7 +276,7 @@ pub fn init_database(app: &AppHandle) -> SqliteResult<Connection> {
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
         [],
-    )?;
+    ).map_err(|e| e.to_string())?;
 
     // Add columns to existing table if they don't exist
     let _ = conn.execute("ALTER TABLE agents ADD COLUMN default_task TEXT", []);
@@ -289,7 +317,7 @@ pub fn init_database(app: &AppHandle) -> SqliteResult<Connection> {
             FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
         )",
         [],
-    )?;
+    ).map_err(|e| e.to_string())?;
 
     // Migrate existing agent_runs table if needed
     let _ = conn.execute("ALTER TABLE agent_runs ADD COLUMN session_id TEXT", []);
@@ -325,7 +353,7 @@ pub fn init_database(app: &AppHandle) -> SqliteResult<Connection> {
              UPDATE agents SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
          END",
         [],
-    )?;
+    ).map_err(|e| e.to_string())?;
 
     // Create settings table for app-wide settings
     conn.execute(
@@ -336,7 +364,7 @@ pub fn init_database(app: &AppHandle) -> SqliteResult<Connection> {
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
         [],
-    )?;
+    ).map_err(|e| e.to_string())?;
 
     // Create trigger to update the updated_at timestamp
     conn.execute(
@@ -347,15 +375,20 @@ pub fn init_database(app: &AppHandle) -> SqliteResult<Connection> {
              UPDATE app_settings SET updated_at = CURRENT_TIMESTAMP WHERE key = NEW.key;
          END",
         [],
-    )?;
+    ).map_err(|e| e.to_string())?;
 
-    Ok(conn)
+    // Enable WAL mode for better concurrent read/write performance
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;").map_err(|e| e.to_string())?;
+
+    // Drop the initialization connection and return the pool
+    drop(conn);
+    Ok(pool)
 }
 
 /// List all agents
 #[tauri::command]
 pub async fn list_agents(db: State<'_, AgentDb>) -> Result<Vec<Agent>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     let mut stmt = conn
         .prepare("SELECT id, name, icon, system_prompt, default_task, model, enable_file_read, enable_file_write, enable_network, hooks, created_at, updated_at FROM agents ORDER BY created_at DESC")
@@ -401,7 +434,7 @@ pub async fn create_agent(
     enable_network: Option<bool>,
     hooks: Option<String>,
 ) -> Result<Agent, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
     let model = model.unwrap_or_else(|| "sonnet".to_string());
     let enable_file_read = enable_file_read.unwrap_or(true);
     let enable_file_write = enable_file_write.unwrap_or(true);
@@ -457,7 +490,7 @@ pub async fn update_agent(
     enable_network: Option<bool>,
     hooks: Option<String>,
 ) -> Result<Agent, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
     let model = model.unwrap_or_else(|| "sonnet".to_string());
 
     // Build dynamic query based on provided parameters
@@ -530,7 +563,7 @@ pub async fn update_agent(
 /// Delete an agent
 #[tauri::command]
 pub async fn delete_agent(db: State<'_, AgentDb>, id: i64) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     conn.execute("DELETE FROM agents WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
@@ -541,7 +574,7 @@ pub async fn delete_agent(db: State<'_, AgentDb>, id: i64) -> Result<(), String>
 /// Get a single agent by ID
 #[tauri::command]
 pub async fn get_agent(db: State<'_, AgentDb>, id: i64) -> Result<Agent, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     let agent = conn
         .query_row(
@@ -575,7 +608,7 @@ pub async fn list_agent_runs(
     db: State<'_, AgentDb>,
     agent_id: Option<i64>,
 ) -> Result<Vec<AgentRun>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     let query = if agent_id.is_some() {
         "SELECT id, agent_id, agent_name, agent_icon, task, model, project_path, session_id, status, pid, process_started_at, created_at, completed_at 
@@ -626,7 +659,7 @@ pub async fn list_agent_runs(
 /// Get a single agent run by ID
 #[tauri::command]
 pub async fn get_agent_run(db: State<'_, AgentDb>, id: i64) -> Result<AgentRun, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     let run = conn
         .query_row(
@@ -741,7 +774,7 @@ pub async fn execute_agent(
 
     // Create a new run record
     let run_id = {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let conn = db.get_conn()?;
         conn.execute(
             "INSERT INTO agent_runs (agent_id, agent_name, agent_icon, task, model, project_path, session_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![agent_id, agent.name, agent.icon, task, execution_model, project_path, ""],
@@ -845,7 +878,7 @@ async fn spawn_agent_system(
 
     // Update the database with PID and status
     {
-        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let conn = db.get_conn()?;
         conn.execute(
             "UPDATE agent_runs SET status = 'running', pid = ?1, process_started_at = ?2 WHERE id = ?3",
             params![pid as i64, now, run_id],
@@ -1143,7 +1176,7 @@ pub async fn list_running_sessions(
     db: State<'_, AgentDb>,
     registry: State<'_, crate::process::ProcessRegistryState>,
 ) -> Result<Vec<AgentRun>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // First get all running sessions from the database
     let mut stmt = conn.prepare(
@@ -1231,7 +1264,7 @@ pub async fn kill_agent_session(
     // If registry kill didn't work, try fallback with PID from database
     if !killed_via_registry {
         let pid_result = {
-            let conn = db.0.lock().map_err(|e| e.to_string())?;
+            let conn = db.get_conn()?;
             conn.query_row(
                 "SELECT pid FROM agent_runs WHERE id = ?1 AND status = 'running'",
                 params![run_id],
@@ -1247,7 +1280,7 @@ pub async fn kill_agent_session(
     }
 
     // Update the database to mark as cancelled
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
     let updated = conn.execute(
         "UPDATE agent_runs SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE id = ?1 AND status = 'running'",
         params![run_id],
@@ -1265,7 +1298,7 @@ pub async fn get_session_status(
     db: State<'_, AgentDb>,
     run_id: i64,
 ) -> Result<Option<String>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     match conn.query_row(
         "SELECT status FROM agent_runs WHERE id = ?1",
@@ -1281,7 +1314,7 @@ pub async fn get_session_status(
 /// Cleanup finished processes and update their status
 #[tauri::command]
 pub async fn cleanup_finished_processes(db: State<'_, AgentDb>) -> Result<Vec<i64>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Get all running processes
     let mut stmt = conn
@@ -1536,7 +1569,7 @@ pub async fn stream_session_output(
 /// Export a single agent to JSON format
 #[tauri::command]
 pub async fn export_agent(db: State<'_, AgentDb>, id: i64) -> Result<String, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Fetch the agent
     let agent = conn
@@ -1587,7 +1620,7 @@ pub async fn export_agent_to_file(
 /// Get the stored Claude binary path from settings
 #[tauri::command]
 pub async fn get_claude_binary_path(db: State<'_, AgentDb>) -> Result<Option<String>, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     match conn.query_row(
         "SELECT value FROM app_settings WHERE key = 'claude_binary_path'",
@@ -1603,7 +1636,7 @@ pub async fn get_claude_binary_path(db: State<'_, AgentDb>) -> Result<Option<Str
 /// Set the Claude binary path in settings
 #[tauri::command]
 pub async fn set_claude_binary_path(db: State<'_, AgentDb>, path: String) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Validate that the path exists and is executable
     let path_buf = std::path::PathBuf::from(&path);
@@ -1722,7 +1755,7 @@ pub async fn import_agent(db: State<'_, AgentDb>, json_data: String) -> Result<A
     }
 
     let agent_data = export_data.agent;
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let conn = db.get_conn()?;
 
     // Check if an agent with the same name already exists
     let existing_count: i64 = conn
