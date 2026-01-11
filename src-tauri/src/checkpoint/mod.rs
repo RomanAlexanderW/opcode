@@ -7,6 +7,9 @@ pub mod manager;
 pub mod state;
 pub mod storage;
 
+/// Default maximum number of checkpoints to retain per session
+pub const DEFAULT_MAX_CHECKPOINTS_PER_SESSION: usize = 15;
+
 /// Represents a checkpoint in the session timeline
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +80,25 @@ pub struct TimelineNode {
     pub file_snapshot_ids: Vec<String>,
 }
 
+/// Retention policy for checkpoint cleanup
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionPolicy {
+    /// Maximum number of checkpoints to keep per session
+    pub max_checkpoints: usize,
+    /// Whether automatic cleanup is enabled after creating checkpoints
+    pub auto_cleanup_enabled: bool,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            max_checkpoints: DEFAULT_MAX_CHECKPOINTS_PER_SESSION,
+            auto_cleanup_enabled: true,
+        }
+    }
+}
+
 /// The complete timeline for a session
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +115,9 @@ pub struct SessionTimeline {
     pub checkpoint_strategy: CheckpointStrategy,
     /// Total number of checkpoints in timeline
     pub total_checkpoints: usize,
+    /// Retention policy for automatic cleanup
+    #[serde(default)]
+    pub retention_policy: RetentionPolicy,
 }
 
 /// Strategy for automatic checkpoint creation
@@ -186,6 +211,7 @@ impl SessionTimeline {
             auto_checkpoint_enabled: false,
             checkpoint_strategy: CheckpointStrategy::default(),
             total_checkpoints: 0,
+            retention_policy: RetentionPolicy::default(),
         }
     }
 

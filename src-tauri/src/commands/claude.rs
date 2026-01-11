@@ -1995,7 +1995,39 @@ pub async fn get_checkpoint_settings(
         "checkpoint_strategy": timeline.checkpoint_strategy,
         "total_checkpoints": timeline.total_checkpoints,
         "current_checkpoint_id": timeline.current_checkpoint_id,
+        "retention_policy": {
+            "max_checkpoints": timeline.retention_policy.max_checkpoints,
+            "auto_cleanup_enabled": timeline.retention_policy.auto_cleanup_enabled,
+        },
     }))
+}
+
+/// Updates retention policy settings for a session
+#[tauri::command]
+pub async fn update_retention_policy(
+    app: tauri::State<'_, crate::checkpoint::state::CheckpointState>,
+    session_id: String,
+    project_id: String,
+    project_path: String,
+    max_checkpoints: usize,
+    auto_cleanup_enabled: bool,
+) -> Result<(), String> {
+    log::info!(
+        "Updating retention policy for session: {} (max: {}, auto_cleanup: {})",
+        session_id,
+        max_checkpoints,
+        auto_cleanup_enabled
+    );
+
+    let manager = app
+        .get_or_create_manager(session_id, project_id, PathBuf::from(project_path))
+        .await
+        .map_err(|e| format!("Failed to get checkpoint manager: {}", e))?;
+
+    manager
+        .update_retention_policy(max_checkpoints, auto_cleanup_enabled)
+        .await
+        .map_err(|e| format!("Failed to update retention policy: {}", e))
 }
 
 /// Clears checkpoint manager for a session (cleanup on session end)
