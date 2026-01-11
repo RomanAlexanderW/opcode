@@ -884,9 +884,12 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       }
     } catch (err) {
       console.error("Failed to send prompt:", err);
-      setError("Failed to send prompt");
+      // Show detailed error message to help with debugging
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      setError(`Failed to send prompt: ${errorMessage}`);
       setIsLoading(false);
       hasActiveSessionRef.current = false;
+      isListeningRef.current = false; // Reset listening state on error
     }
   };
 

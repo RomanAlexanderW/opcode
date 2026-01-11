@@ -132,28 +132,39 @@ async function restApiCall<T>(endpoint: string, params?: any): Promise<T> {
  * Unified API adapter that works in both Tauri and web environments
  */
 export async function apiCall<T>(command: string, params?: any): Promise<T> {
-  const isWeb = !detectEnvironment();
-  
-  if (!isWeb) {
-    // Tauri environment - try invoke
+  const isTauri = detectEnvironment();
+
+  // Special handling for commands that use streaming/events
+  // These commands require matching event systems (Tauri events vs CustomEvents)
+  const streamingCommands = ['execute_claude_code', 'continue_claude_code', 'resume_claude_code'];
+  const isStreamingCommand = streamingCommands.includes(command);
+
+  if (isTauri) {
+    // Tauri environment - use invoke
     console.log(`[Tauri] Calling: ${command}`, params);
     try {
       return await invoke<T>(command, params);
     } catch (error) {
+      // For streaming commands, don't fall back to web mode because the event
+      // listeners are already set up for Tauri events, not CustomEvents.
+      // Falling back would cause events to be dispatched but never received.
+      if (isStreamingCommand) {
+        console.error(`[Tauri] Streaming command failed:`, error);
+        throw error; // Re-throw to let the UI show the actual error
+      }
+
       console.warn(`[Tauri] invoke failed, falling back to web mode:`, error);
-      // Fall through to web mode
+      // Fall through to web mode for non-streaming commands only
     }
   }
-  
+
   // Web environment - use REST API
   console.log(`[Web] Calling: ${command}`, params);
-  
-  // Special handling for commands that use streaming/events
-  const streamingCommands = ['execute_claude_code', 'continue_claude_code', 'resume_claude_code'];
-  if (streamingCommands.includes(command)) {
+
+  if (isStreamingCommand) {
     return handleStreamingCommand<T>(command, params);
   }
-  
+
   // Map Tauri commands to REST endpoints
   const endpoint = mapCommandToEndpoint(command, params);
   return await restApiCall<T>(endpoint, params);
