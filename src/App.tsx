@@ -499,7 +499,7 @@ function App() {
         : null;
       if (cached === 'true') return true;
       if (cached === 'false') return false;
-    } catch (_ignore) {}
+    } catch (err) { console.debug("localStorage not available:", err); }
     return true; // default if no cache
   });
 

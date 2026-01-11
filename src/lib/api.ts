@@ -859,8 +859,8 @@ export const api = {
       return await apiCall<AgentRunWithMetrics[]>('list_agent_runs', { agentId });
     } catch (error) {
       console.error("Failed to list agent runs:", error);
-      // Return empty array instead of throwing to prevent UI crashes
-      return [];
+      // Re-throw to let UI components handle error display properly
+      throw new Error(`Failed to list agent runs: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
   },
 
@@ -874,8 +874,8 @@ export const api = {
       return await apiCall<AgentRunWithMetrics[]>('list_agent_runs_with_metrics', { agentId });
     } catch (error) {
       console.error("Failed to list agent runs with metrics:", error);
-      // Return empty array instead of throwing to prevent UI crashes
-      return [];
+      // Re-throw to let UI components handle error display properly
+      throw new Error(`Failed to list agent runs with metrics: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
   },
 

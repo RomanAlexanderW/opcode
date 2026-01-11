@@ -23,12 +23,15 @@ jobs:
   build-macos:
     uses: ./.github/workflows/build-macos.yml
     secrets: inherit
+  build-windows:
+    uses: ./.github/workflows/build-windows.yml
+    secrets: inherit
   
 
   # Create release after all builds complete
   create-release:
     name: Create Release
-    needs: [build-linux, build-macos]
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     
     steps:
@@ -64,6 +67,12 @@ jobs:
           if [ -d "artifacts/macos-universal" ]; then
             cp artifacts/macos-universal/opcode.dmg release-assets/opcode_${{ steps.version.outputs.version }}_macos_universal.dmg || true
             cp artifacts/macos-universal/opcode.app.zip release-assets/opcode_${{ steps.version.outputs.version }}_macos_universal.app.tar.gz || true
+          fi
+          
+          # Windows artifacts
+          if [ -d "artifacts/windows-x86_64" ]; then
+            cp artifacts/windows-x86_64/*.msi release-assets/opcode_${{ steps.version.outputs.version }}_windows_x86_64.msi || true
+            cp artifacts/windows-x86_64/*.exe release-assets/opcode_${{ steps.version.outputs.version }}_windows_x86_64_setup.exe || true
           fi
           
           # Create source code archives
@@ -103,7 +112,7 @@ jobs:
 
             ## opcode ${{ steps.version.outputs.version }}
 
-            This release was built and signed by CI. Artifacts for macOS and Linux are attached below.
+            This release was built and signed by CI. Artifacts for Windows, macOS, and Linux are attached below.
 
             - Auto-generated release notes are included below (commits, PRs, and contributors).
             - Checksums (`.sha256`) are provided for all assets.
