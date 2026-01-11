@@ -48,12 +48,14 @@ const getProjectName = (path: string): string => {
 const getDisplayPath = (path: string, maxLength: number = 30): string => {
   // Try to make path home-relative
   let displayPath = path;
-  const homeIndicators = ['/Users/', '/home/'];
+  // Normalize path separators for display (handle both Windows and Unix paths)
+  const normalizedPath = path.replace(/\\/g, '/');
+  const homeIndicators = ['/Users/', '/home/', '/C:/Users/'];
   for (const indicator of homeIndicators) {
-    if (path.includes(indicator)) {
-      const parts = path.split('/');
-      const userIndex = parts.findIndex((_part, i) => 
-        i > 0 && parts[i - 1] === indicator.split('/')[1]
+    if (normalizedPath.includes(indicator)) {
+      const parts = normalizedPath.split('/');
+      const userIndex = parts.findIndex((_part, i) =>
+        i > 0 && (parts[i - 1] === 'Users' || parts[i - 1] === 'home')
       );
       if (userIndex > 0) {
         const relativePath = parts.slice(userIndex + 1).join('/');

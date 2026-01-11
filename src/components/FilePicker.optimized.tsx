@@ -271,7 +271,9 @@ export const FilePicker: React.FC<FilePickerProps> = React.memo(({
           variant="ghost"
           size="icon"
           onClick={() => {
-            const parentPath = currentPath.split('/').slice(0, -1).join('/') || '/';
+            // Handle both Unix and Windows path separators
+            const normalizedPath = currentPath.replace(/\\/g, '/');
+            const parentPath = normalizedPath.split('/').slice(0, -1).join('/') || (currentPath.match(/^[A-Za-z]:/) ? currentPath.slice(0, 3) : '/');
             setCurrentPath(parentPath);
             setSearchQuery("");
           }}
