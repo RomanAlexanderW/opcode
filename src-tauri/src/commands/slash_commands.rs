@@ -130,11 +130,14 @@ fn load_command_from_file(file_path: &Path, base_path: &Path, scope: &str) -> Re
         None => format!("/{name}"),
     };
 
-    // Generate unique ID
+    // Generate unique ID (handle both Unix and Windows path separators)
     let id = format!(
         "{}-{}",
         scope,
-        file_path.to_string_lossy().replace('/', "-")
+        file_path
+            .to_string_lossy()
+            .replace('/', "-")
+            .replace('\\', "-")
     );
 
     // Check for special content

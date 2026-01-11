@@ -421,13 +421,20 @@ pub async fn list_projects() -> Result<Vec<Project>, String> {
     Ok(projects)
 }
 
+/// Encodes a path for use as a project directory name
+/// Handles both Unix (/) and Windows (\) path separators
+fn encode_project_path(path: &str) -> String {
+    // Replace both forward slashes (Unix) and backslashes (Windows) with hyphens
+    path.replace('/', "-").replace('\\', "-")
+}
+
 /// Creates a new project for the given directory path
 #[tauri::command]
 pub async fn create_project(path: String) -> Result<Project, String> {
     log::info!("Creating project for path: {}", path);
 
-    // Encode the path to create a project ID
-    let project_id = path.replace('/', "-");
+    // Encode the path to create a project ID (handles both Unix and Windows paths)
+    let project_id = encode_project_path(&path);
 
     // Get claude directory
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
