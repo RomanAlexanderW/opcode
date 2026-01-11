@@ -14,6 +14,104 @@ fn create_command_with_env(program: &str) -> Command {
     crate::claude_binary::create_command_with_env(program)
 }
 
+/// Reads global MCP servers from ~/.claude/settings.json
+/// This provides compatibility with Claude Code's global MCP configuration
+fn read_global_mcp_servers() -> Vec<MCPServer> {
+    let mut servers = Vec::new();
+
+    // Get the path to ~/.claude/settings.json
+    let settings_path = match dirs::home_dir() {
+        Some(home) => home.join(".claude").join("settings.json"),
+        None => {
+            info!("Could not find home directory for global MCP servers");
+            return servers;
+        }
+    };
+
+    if !settings_path.exists() {
+        info!("Global settings file not found at {:?}", settings_path);
+        return servers;
+    }
+
+    // Read and parse the settings file
+    let content = match fs::read_to_string(&settings_path) {
+        Ok(c) => c,
+        Err(e) => {
+            error!("Failed to read global settings: {}", e);
+            return servers;
+        }
+    };
+
+    let settings: serde_json::Value = match serde_json::from_str(&content) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("Failed to parse global settings: {}", e);
+            return servers;
+        }
+    };
+
+    // Extract mcpServers from settings
+    if let Some(mcp_servers) = settings.get("mcpServers").and_then(|v| v.as_object()) {
+        info!(
+            "Found {} global MCP servers in settings.json",
+            mcp_servers.len()
+        );
+
+        for (name, config) in mcp_servers {
+            let mut server = MCPServer {
+                name: name.clone(),
+                transport: "stdio".to_string(),
+                command: None,
+                args: vec![],
+                env: HashMap::new(),
+                url: None,
+                scope: "user".to_string(), // Global servers have "user" scope
+                is_active: false,
+                status: ServerStatus {
+                    running: false,
+                    error: None,
+                    last_checked: None,
+                },
+            };
+
+            // Parse command
+            if let Some(cmd) = config.get("command").and_then(|v| v.as_str()) {
+                server.command = Some(cmd.to_string());
+            }
+
+            // Parse args
+            if let Some(args) = config.get("args").and_then(|v| v.as_array()) {
+                server.args = args
+                    .iter()
+                    .filter_map(|a| a.as_str().map(|s| s.to_string()))
+                    .collect();
+            }
+
+            // Parse env
+            if let Some(env) = config.get("env").and_then(|v| v.as_object()) {
+                for (key, value) in env {
+                    if let Some(val_str) = value.as_str() {
+                        server.env.insert(key.clone(), val_str.to_string());
+                    }
+                }
+            }
+
+            // Check for SSE transport
+            if let Some(url) = config.get("url").and_then(|v| v.as_str()) {
+                server.transport = "sse".to_string();
+                server.url = Some(url.to_string());
+            }
+
+            info!("Loaded global MCP server: {}", name);
+            servers.push(server);
+        }
+    } else {
+        info!("No mcpServers section found in global settings");
+    }
+
+    servers
+}
+
 /// Finds the full path to the claude binary
 /// This is necessary because macOS apps have a limited PATH environment
 fn find_claude_binary(app_handle: &AppHandle) -> Result<String> {
@@ -208,6 +306,68 @@ pub async fn mcp_add(
     }
 }
 
+/// Helper function to get detailed server info including scope
+fn get_server_details(app: &AppHandle, name: &str) -> Option<MCPServer> {
+    match execute_claude_mcp_command(app, vec!["get", name]) {
+        Ok(output) => {
+            let mut scope = "local".to_string();
+            let mut transport = "stdio".to_string();
+            let mut command = None;
+            let mut args = vec![];
+            let env = HashMap::new();
+            let mut url = None;
+
+            for line in output.lines() {
+                let line = line.trim();
+
+                if line.starts_with("Scope:") {
+                    let scope_part = line.replace("Scope:", "").trim().to_string();
+                    if scope_part.to_lowercase().contains("local") {
+                        scope = "local".to_string();
+                    } else if scope_part.to_lowercase().contains("project") {
+                        scope = "project".to_string();
+                    } else if scope_part.to_lowercase().contains("user")
+                        || scope_part.to_lowercase().contains("global")
+                    {
+                        scope = "user".to_string();
+                    }
+                } else if line.starts_with("Type:") {
+                    transport = line.replace("Type:", "").trim().to_string();
+                } else if line.starts_with("Command:") {
+                    command = Some(line.replace("Command:", "").trim().to_string());
+                } else if line.starts_with("Args:") {
+                    let args_str = line.replace("Args:", "").trim().to_string();
+                    if !args_str.is_empty() {
+                        args = args_str.split_whitespace().map(|s| s.to_string()).collect();
+                    }
+                } else if line.starts_with("URL:") {
+                    url = Some(line.replace("URL:", "").trim().to_string());
+                }
+            }
+
+            Some(MCPServer {
+                name: name.to_string(),
+                transport,
+                command,
+                args,
+                env,
+                url,
+                scope,
+                is_active: false,
+                status: ServerStatus {
+                    running: false,
+                    error: None,
+                    last_checked: None,
+                },
+            })
+        }
+        Err(e) => {
+            error!("Failed to get server details for {}: {}", name, e);
+            None
+        }
+    }
+}
+
 /// Lists all configured MCP servers
 #[tauri::command]
 pub async fn mcp_list(app: AppHandle) -> Result<Vec<MCPServer>, String> {
@@ -225,8 +385,8 @@ pub async fn mcp_list(app: AppHandle) -> Result<Vec<MCPServer>, String> {
                 return Ok(vec![]);
             }
 
-            // Parse the text output, handling multi-line commands
-            let mut servers = Vec::new();
+            // Parse the text output to extract server names
+            let mut server_names = Vec::new();
             let lines: Vec<&str> = trimmed.lines().collect();
             info!("Total lines in output: {}", lines.len());
             for (idx, line) in lines.iter().enumerate() {
@@ -249,60 +409,24 @@ pub async fn mcp_list(app: AppHandle) -> Result<Vec<MCPServer>, String> {
 
                     if !potential_name.contains('/') && !potential_name.contains('\\') {
                         info!("Valid server name detected: {:?}", potential_name);
-                        let name = potential_name.to_string();
-                        let mut command_parts = vec![line[colon_pos + 1..].trim().to_string()];
-                        info!("Initial command part: {:?}", command_parts[0]);
+                        server_names.push(potential_name.to_string());
 
-                        // Check if command continues on next lines
+                        // Skip command continuation lines
                         i += 1;
                         while i < lines.len() {
                             let next_line = lines[i];
-                            info!("Checking next line {} for continuation: {:?}", i, next_line);
-
-                            // If the next line starts with a server name pattern, break
                             if next_line.contains(':') {
                                 let potential_next_name =
                                     next_line.split(':').next().unwrap_or("").trim();
-                                info!(
-                                    "Found colon in next line, potential name: {:?}",
-                                    potential_next_name
-                                );
                                 if !potential_next_name.is_empty()
                                     && !potential_next_name.contains('/')
                                     && !potential_next_name.contains('\\')
                                 {
-                                    info!("Next line is a new server, breaking");
                                     break;
                                 }
                             }
-                            // Otherwise, this line is a continuation of the command
-                            info!("Line {} is a continuation", i);
-                            command_parts.push(next_line.trim().to_string());
                             i += 1;
                         }
-
-                        // Join all command parts
-                        let full_command = command_parts.join(" ");
-                        info!("Full command for server '{}': {:?}", name, full_command);
-
-                        // For now, we'll create a basic server entry
-                        servers.push(MCPServer {
-                            name: name.clone(),
-                            transport: "stdio".to_string(), // Default assumption
-                            command: Some(full_command),
-                            args: vec![],
-                            env: HashMap::new(),
-                            url: None,
-                            scope: "local".to_string(), // Default assumption
-                            is_active: false,
-                            status: ServerStatus {
-                                running: false,
-                                error: None,
-                                last_checked: None,
-                            },
-                        });
-                        info!("Added server: {:?}", name);
-
                         continue;
                     } else {
                         info!("Skipping line - name contains path separators");
@@ -314,17 +438,87 @@ pub async fn mcp_list(app: AppHandle) -> Result<Vec<MCPServer>, String> {
                 i += 1;
             }
 
-            info!("Found {} MCP servers total", servers.len());
+            // Now get detailed info for each server (including correct scope)
+            let mut servers = Vec::new();
+            for name in &server_names {
+                if let Some(server) = get_server_details(&app, name) {
+                    info!(
+                        "Got detailed info for server '{}': scope='{}'",
+                        name, server.scope
+                    );
+                    servers.push(server);
+                } else {
+                    // Fallback: create basic entry if get fails
+                    info!("Using fallback for server '{}'", name);
+                    servers.push(MCPServer {
+                        name: name.clone(),
+                        transport: "stdio".to_string(),
+                        command: None,
+                        args: vec![],
+                        env: HashMap::new(),
+                        url: None,
+                        scope: "local".to_string(),
+                        is_active: false,
+                        status: ServerStatus {
+                            running: false,
+                            error: None,
+                            last_checked: None,
+                        },
+                    });
+                }
+            }
+
+            info!("Found {} MCP servers from CLI", servers.len());
+
+            // Also read global servers from ~/.claude/settings.json
+            // This ensures compatibility with Claude Code's global MCP configuration
+            let global_servers = read_global_mcp_servers();
+            info!(
+                "Found {} global MCP servers from settings.json",
+                global_servers.len()
+            );
+
+            // Merge global servers, avoiding duplicates (CLI servers take precedence)
+            let cli_server_names: std::collections::HashSet<String> =
+                servers.iter().map(|s| s.name.clone()).collect();
+
+            for global_server in global_servers {
+                if !cli_server_names.contains(&global_server.name) {
+                    info!(
+                        "Adding global server '{}' not found in CLI list",
+                        global_server.name
+                    );
+                    servers.push(global_server);
+                } else {
+                    info!(
+                        "Skipping global server '{}' - already in CLI list",
+                        global_server.name
+                    );
+                }
+            }
+
+            info!("Total MCP servers after merge: {}", servers.len());
             for (idx, server) in servers.iter().enumerate() {
                 info!(
-                    "Server {}: name='{}', command={:?}",
-                    idx, server.name, server.command
+                    "Server {}: name='{}', scope='{}', command={:?}",
+                    idx, server.name, server.scope, server.command
                 );
             }
             Ok(servers)
         }
         Err(e) => {
-            error!("Failed to list MCP servers: {}", e);
+            error!("Failed to list MCP servers via CLI: {}", e);
+
+            // Even if CLI fails, try to return global servers from settings.json
+            let global_servers = read_global_mcp_servers();
+            if !global_servers.is_empty() {
+                info!(
+                    "CLI failed but found {} global servers from settings.json",
+                    global_servers.len()
+                );
+                return Ok(global_servers);
+            }
+
             Err(e.to_string())
         }
     }

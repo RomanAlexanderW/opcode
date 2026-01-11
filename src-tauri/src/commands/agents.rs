@@ -166,6 +166,13 @@ impl AgentRunMetrics {
     }
 }
 
+/// Encodes a path for use as a project directory name
+/// Handles both Unix (/) and Windows (\) path separators
+fn encode_project_path(path: &str) -> String {
+    // Replace both forward slashes (Unix) and backslashes (Windows) with hyphens
+    path.replace('/', "-").replace('\\', "-")
+}
+
 /// Read JSONL content from a session file
 pub async fn read_session_jsonl(session_id: &str, project_path: &str) -> Result<String, String> {
     let claude_dir = dirs::home_dir()
@@ -173,8 +180,8 @@ pub async fn read_session_jsonl(session_id: &str, project_path: &str) -> Result<
         .join(".claude")
         .join("projects");
 
-    // Encode project path to match Claude Code's directory naming
-    let encoded_project = project_path.replace('/', "-");
+    // Encode project path to match Claude Code's directory naming (handles both Unix and Windows paths)
+    let encoded_project = encode_project_path(project_path);
     let project_dir = claude_dir.join(&encoded_project);
     let session_file = project_dir.join(format!("{}.jsonl", session_id));
 
@@ -1464,7 +1471,7 @@ pub async fn stream_session_output(
             None => return,
         };
 
-        let encoded_project = project_path.replace('/', "-");
+        let encoded_project = encode_project_path(&project_path);
         let project_dir = claude_dir.join(&encoded_project);
         let session_file = project_dir.join(format!("{}.jsonl", session_id));
 
