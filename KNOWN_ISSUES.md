@@ -33,11 +33,28 @@ This document tracks known issues and technical debt identified during a compreh
 **Impact:** Any CLI formatting change breaks integration
 **Recommended Fix:** Request JSON output format from Claude CLI
 
-### 4. Broad File System Permissions
+### 4. Broad File System Permissions (Intentional)
 **Location:** `src-tauri/tauri.conf.json`
-**Issue:** File system scope is `$HOME/**` (entire home directory)
-**Impact:** Security concern - potential for data exfiltration
-**Note:** May be necessary for Claude Code integration, but should be documented
+**Scope:** `$HOME/**` (entire home directory)
+**Status:** This is intentional and required for OpCode's core functionality.
+
+**Rationale:**
+OpCode is a GUI wrapper for Claude Code, which needs to access user projects anywhere in their home directory. The file system scope includes:
+- Reading project files for context (source code, configs, documentation)
+- Writing generated code and modifications to user projects
+- Creating and managing checkpoints/snapshots of project state
+- Accessing `.claude/` configuration directories
+
+**Security Considerations:**
+- This is a power-user developer tool, not a general consumer application
+- Users explicitly choose which directories Claude Code can access per session
+- The scope matches what the underlying Claude Code CLI already has access to
+- All file operations are logged and auditable through the session history
+
+**Alternative Considered:** Restricting to specific directories was considered but rejected because:
+- Developers have projects scattered across their home directory
+- Requiring explicit permission for each project directory creates poor UX
+- The underlying Claude Code CLI already has this access level
 
 ### 5. No Test Coverage
 **Location:** Entire codebase
@@ -73,11 +90,12 @@ This document tracks known issues and technical debt identified during a compreh
 **Impact:** Disk usage grows unbounded
 **Recommended Fix:** Implement retention policy (keep last N checkpoints per session)
 
-### 10. Image Crate Version Pin
+### 10. Image Crate Version Pin (Resolved)
 **Location:** `src-tauri/Cargo.toml`
-**Issue:** `image = "=0.25.1"` pinned to avoid Rust edition 2024 requirement
-**Impact:** Can't update to newer versions with potential security fixes
-**Recommended Fix:** Plan migration to Rust edition 2024
+**Previous Issue:** `image = "=0.25.1"` was pinned due to concerns about Rust edition 2024 requirement
+**Resolution:** The image crate (0.25.x) uses edition 2021, not edition 2024. The exact pin was unnecessary and has been relaxed to `image = "0.25"` to allow semver-compatible updates while staying on the 0.25.x line.
+
+**Note:** When image 0.26 releases, evaluate if it requires edition 2024 before updating.
 
 ---
 
