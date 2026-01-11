@@ -341,7 +341,7 @@ impl CheckpointStorage {
         keep_count: usize,
     ) -> Result<usize> {
         let paths = CheckpointPaths::new(&self.claude_dir, project_id, session_id);
-        let timeline = self.load_timeline(&paths.timeline_file)?;
+        let mut timeline = self.load_timeline(&paths.timeline_file)?;
 
         // Collect all checkpoint IDs in chronological order
         let mut all_checkpoints = Vec::new();
@@ -354,19 +354,62 @@ impl CheckpointStorage {
 
         // Keep only the most recent checkpoints
         let to_remove = all_checkpoints.len().saturating_sub(keep_count);
+        
+        if to_remove == 0 {
+            log::debug!(
+                "Checkpoint cleanup: {} checkpoints exist, keep_count={}, nothing to remove",
+                all_checkpoints.len(),
+                keep_count
+            );
+            return Ok(0);
+        }
+
+        log::info!(
+            "Checkpoint cleanup: removing {} oldest checkpoints (keeping {})",
+            to_remove,
+            keep_count
+        );
+
         let mut removed_count = 0;
+        let mut removed_ids = Vec::new();
 
         for checkpoint in all_checkpoints.into_iter().take(to_remove) {
-            if self.remove_checkpoint(&paths, &checkpoint.id).is_ok() {
-                removed_count += 1;
+            let checkpoint_id = checkpoint.id.clone();
+            match self.remove_checkpoint(&paths, &checkpoint_id) {
+                Ok(_) => {
+                    removed_count += 1;
+                    removed_ids.push(checkpoint_id.clone());
+                    log::info!(
+                        "Cleaned up checkpoint {} (created at {})",
+                        &checkpoint_id[..8.min(checkpoint_id.len())],
+                        checkpoint.timestamp.format("%Y-%m-%d %H:%M:%S")
+                    );
+                }
+                Err(e) => {
+                    log::warn!("Failed to remove checkpoint {}: {}", checkpoint_id, e);
+                }
             }
         }
 
-        // Run garbage collection to clean up orphaned content
+        // Update the timeline to remove cleaned up checkpoints
         if removed_count > 0 {
+            if let Some(root) = &timeline.root_node {
+                let new_root = Self::remove_checkpoints_from_tree(root, &removed_ids);
+                timeline.root_node = new_root;
+                timeline.total_checkpoints = timeline.total_checkpoints.saturating_sub(removed_count);
+                
+                // Save the updated timeline
+                if let Err(e) = self.save_timeline(&paths.timeline_file, &timeline) {
+                    log::warn!("Failed to update timeline after cleanup: {}", e);
+                }
+            }
+
+            // Run garbage collection to clean up orphaned content
             match self.garbage_collect_content(project_id, session_id) {
                 Ok(gc_count) => {
-                    log::info!("Garbage collected {} orphaned content files", gc_count);
+                    if gc_count > 0 {
+                        log::info!("Garbage collected {} orphaned content files", gc_count);
+                    }
                 }
                 Err(e) => {
                     log::warn!("Failed to garbage collect content: {}", e);
@@ -374,7 +417,44 @@ impl CheckpointStorage {
             }
         }
 
+        log::info!(
+            "Checkpoint cleanup complete: removed {} checkpoints, {} remaining",
+            removed_count,
+            timeline.total_checkpoints
+        );
+
         Ok(removed_count)
+    }
+
+    /// Remove checkpoints from the timeline tree
+    fn remove_checkpoints_from_tree(
+        node: &TimelineNode,
+        ids_to_remove: &[String],
+    ) -> Option<TimelineNode> {
+        // If this node should be removed
+        if ids_to_remove.contains(&node.checkpoint.id) {
+            // Return the first child that should not be removed (if any)
+            // This preserves the tree structure by promoting children
+            for child in &node.children {
+                if let Some(new_root) = Self::remove_checkpoints_from_tree(child, ids_to_remove) {
+                    return Some(new_root);
+                }
+            }
+            return None;
+        }
+
+        // This node stays, but filter its children
+        let filtered_children: Vec<TimelineNode> = node
+            .children
+            .iter()
+            .filter_map(|child| Self::remove_checkpoints_from_tree(child, ids_to_remove))
+            .collect();
+
+        Some(TimelineNode {
+            checkpoint: node.checkpoint.clone(),
+            children: filtered_children,
+            file_snapshot_ids: node.file_snapshot_ids.clone(),
+        })
     }
 
     /// Collect all checkpoints from the tree in order

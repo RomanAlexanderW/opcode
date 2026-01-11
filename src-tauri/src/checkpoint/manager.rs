@@ -292,6 +292,37 @@ impl CheckpointManager {
         let mut timeline = self.timeline.write().await;
         timeline.current_checkpoint_id = Some(checkpoint_id);
 
+        // Apply retention policy - automatically cleanup old checkpoints if enabled
+        if timeline.retention_policy.auto_cleanup_enabled {
+            let max_checkpoints = timeline.retention_policy.max_checkpoints;
+            // Release the lock before calling cleanup to avoid deadlock
+            drop(timeline);
+            
+            match self.storage.cleanup_old_checkpoints(
+                &self.project_id,
+                &self.session_id,
+                max_checkpoints,
+            ) {
+                Ok(removed) => {
+                    if removed > 0 {
+                        log::info!(
+                            "Retention policy applied: removed {} old checkpoints (max: {})",
+                            removed,
+                            max_checkpoints
+                        );
+                        
+                        // Reload timeline after cleanup
+                        let updated_timeline = self.storage.load_timeline(&paths.timeline_file)?;
+                        let mut timeline_lock = self.timeline.write().await;
+                        *timeline_lock = updated_timeline;
+                    }
+                }
+                Err(e) => {
+                    log::warn!("Failed to apply retention policy: {}", e);
+                }
+            }
+        }
+
         // Reset file tracker
         let mut tracker = self.file_tracker.write().await;
         for (_, state) in tracker.tracked_files.iter_mut() {
@@ -762,6 +793,37 @@ impl CheckpointManager {
             .save_timeline(&paths.timeline_file, &timeline)?;
 
         Ok(())
+    }
+
+    /// Update retention policy settings
+    pub async fn update_retention_policy(
+        &self,
+        max_checkpoints: usize,
+        auto_cleanup_enabled: bool,
+    ) -> Result<()> {
+        let mut timeline = self.timeline.write().await;
+        timeline.retention_policy.max_checkpoints = max_checkpoints;
+        timeline.retention_policy.auto_cleanup_enabled = auto_cleanup_enabled;
+
+        // Save updated timeline
+        let claude_dir = self.storage.claude_dir.clone();
+        let paths = CheckpointPaths::new(&claude_dir, &self.project_id, &self.session_id);
+        self.storage
+            .save_timeline(&paths.timeline_file, &timeline)?;
+
+        log::info!(
+            "Retention policy updated: max_checkpoints={}, auto_cleanup={}",
+            max_checkpoints,
+            auto_cleanup_enabled
+        );
+
+        Ok(())
+    }
+
+    /// Get current retention policy
+    pub async fn get_retention_policy(&self) -> super::RetentionPolicy {
+        let timeline = self.timeline.read().await;
+        timeline.retention_policy.clone()
     }
 
     /// Get files modified since a given timestamp
