@@ -242,7 +242,26 @@ fn create_command_with_env(program: &str) -> Command {
     // Convert std::process::Command to tokio::process::Command
     let _std_cmd = crate::claude_binary::create_command_with_env(program);
 
-    // Create a new tokio Command from the program path
+    // On Windows, .cmd and .bat files need to be run through cmd.exe
+    // Also hide the console window using CREATE_NO_WINDOW flag
+    #[cfg(windows)]
+    let mut tokio_cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let mut cmd = if program.to_lowercase().ends_with(".cmd") || program.to_lowercase().ends_with(".bat") {
+            log::info!("Windows batch file detected, using cmd.exe /C: {}", program);
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(program);
+            c
+        } else {
+            Command::new(program)
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    };
+
+    #[cfg(not(windows))]
     let mut tokio_cmd = Command::new(program);
 
     // Copy over all environment variables

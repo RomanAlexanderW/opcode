@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { 
+import {
   Copy,
   ChevronDown,
   GitBranch,
@@ -15,38 +15,7 @@ import { Label } from "@/components/ui/label";
 import { Popover } from "@/components/ui/popover";
 import { api, type Session } from "@/lib/api";
 import { cn } from "@/lib/utils";
-
-// Conditional imports for Tauri APIs
-let tauriListen: any;
-type UnlistenFn = () => void;
-
-try {
-  if (typeof window !== 'undefined' && window.__TAURI__) {
-    tauriListen = require("@tauri-apps/api/event").listen;
-  }
-} catch (e) {
-  console.log('[ClaudeCodeSession] Tauri APIs not available, using web mode');
-}
-
-// Web-compatible replacements
-const listen = tauriListen || ((eventName: string, callback: (event: any) => void) => {
-  console.log('[ClaudeCodeSession] Setting up DOM event listener for:', eventName);
-
-  // In web mode, listen for DOM events
-  const domEventHandler = (event: any) => {
-    console.log('[ClaudeCodeSession] DOM event received:', eventName, event.detail);
-    // Simulate Tauri event structure
-    callback({ payload: event.detail });
-  };
-
-  window.addEventListener(eventName, domEventHandler);
-
-  // Return unlisten function
-  return Promise.resolve(() => {
-    console.log('[ClaudeCodeSession] Removing DOM event listener for:', eventName);
-    window.removeEventListener(eventName, domEventHandler);
-  });
-});
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { StreamMessage } from "./StreamMessage";
 import { FloatingPromptInput, type FloatingPromptInputRef } from "./FloatingPromptInput";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -143,6 +112,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   const floatingPromptRef = useRef<FloatingPromptInputRef>(null);
   const queuedPromptsRef = useRef<Array<{ id: string; prompt: string; model: "sonnet" | "opus" }>>([]);
   const isMountedRef = useRef(true);
+  const currentSessionIdRef = useRef<string | null>(null); // Track session ID for reload fallback
   const isListeningRef = useRef(false);
   const sessionStartTime = useRef<number>(Date.now());
   const isIMEComposingRef = useRef(false);
@@ -275,9 +245,11 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       extractedSessionInfo,
       effectiveSession,
       messagesCount: messages.length,
-      isLoading
+      displayableCount: displayableMessages.length,
+      isLoading,
+      messageTypes: messages.map(m => m.type).join(', ')
     });
-  }, [projectPath, session, extractedSessionInfo, effectiveSession, messages.length, isLoading]);
+  }, [projectPath, session, extractedSessionInfo, effectiveSession, messages.length, displayableMessages.length, isLoading]);
 
   // Load session history if resuming
   useEffect(() => {
@@ -542,31 +514,11 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
 
         let currentSessionId: string | null = claudeSessionId || effectiveSession?.id || null;
 
-        // Helper to attach session-specific listeners **once we are sure**
-        const attachSessionSpecificListeners = async (sid: string) => {
-          console.log('[ClaudeCodeSession] Attaching session-specific listeners for', sid);
-
-          const specificOutputUnlisten = await listen(`claude-output:${sid}`, (evt: any) => {
-            handleStreamMessage(evt.payload);
-          });
-
-          const specificErrorUnlisten = await listen(`claude-error:${sid}`, (evt: any) => {
-            console.error('Claude error (scoped):', evt.payload);
-            setError(evt.payload);
-          });
-
-          const specificCompleteUnlisten = await listen(`claude-complete:${sid}`, (evt: any) => {
-            console.log('[ClaudeCodeSession] Received claude-complete (scoped):', evt.payload);
-            processComplete(evt.payload);
-          });
-
-          // Replace existing unlisten refs with these new ones (after cleaning up)
-          unlistenRefs.current.forEach((u) => u());
-          unlistenRefs.current = [specificOutputUnlisten, specificErrorUnlisten, specificCompleteUnlisten];
-        };
-
-        // Generic listeners (catch-all)
-        const genericOutputUnlisten = await listen('claude-output', async (event: any) => {
+        // Use generic listeners throughout - no switching needed since backend emits to both channels
+        // This avoids race conditions when switching between listener types
+        console.log('[ClaudeCodeSession] Setting up claude-output listener');
+        const genericOutputUnlisten = await listen('claude-output', (event: any) => {
+          console.log('[ClaudeCodeSession] >>> RECEIVED claude-output event:', typeof event.payload, event.payload?.substring?.(0, 100));
           handleStreamMessage(event.payload);
 
           // Attempt to extract session_id on the fly (for the very first init)
@@ -576,13 +528,14 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
               if (!currentSessionId || currentSessionId !== msg.session_id) {
                 console.log('[ClaudeCodeSession] Detected new session_id from generic listener:', msg.session_id);
                 currentSessionId = msg.session_id;
+                currentSessionIdRef.current = msg.session_id; // Update ref for reload fallback
                 setClaudeSessionId(msg.session_id);
 
                 // If we haven't extracted session info before, do it now
                 if (!extractedSessionInfo) {
                   const projectId = projectPath.replace(/[^a-zA-Z0-9]/g, '-');
                   setExtractedSessionInfo({ sessionId: msg.session_id, projectId });
-                  
+
                   // Save session data for restoration
                   SessionPersistenceService.saveSession(
                     msg.session_id,
@@ -591,9 +544,6 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
                     messages.length
                   );
                 }
-
-                // Switch to session-specific listeners
-                await attachSessionSpecificListeners(msg.session_id);
               }
             }
           } catch {
@@ -603,13 +553,17 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
 
         // Helper to process any JSONL stream message string or object
         function handleStreamMessage(payload: string | ClaudeStreamMessage) {
+          console.log('[ClaudeCodeSession] handleStreamMessage CALLED, isMounted:', isMountedRef.current);
           try {
             // Don't process if component unmounted
-            if (!isMountedRef.current) return;
-            
+            if (!isMountedRef.current) {
+              console.log('[ClaudeCodeSession] SKIPPING - component unmounted');
+              return;
+            }
+
             let message: ClaudeStreamMessage;
             let rawPayload: string;
-            
+
             if (typeof payload === 'string') {
               // Tauri mode: payload is a JSON string
               rawPayload = payload;
@@ -619,8 +573,8 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
               message = payload;
               rawPayload = JSON.stringify(payload);
             }
-            
-            console.log('[ClaudeCodeSession] handleStreamMessage - message type:', message.type);
+
+            console.log('[ClaudeCodeSession] handleStreamMessage - message type:', message.type, 'will call setMessages');
 
             // Store raw JSONL
             setRawJsonlOutput((prev) => [...prev, rawPayload]);
@@ -692,9 +646,13 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
               sessionMetrics.current.errorsEncountered += 1;
             }
 
-            setMessages((prev) => [...prev, message]);
+            console.log('[ClaudeCodeSession] >>> CALLING setMessages with message type:', message.type);
+            setMessages((prev) => {
+              console.log('[ClaudeCodeSession] setMessages callback - prev length:', prev.length, 'adding message type:', message.type);
+              return [...prev, message];
+            });
           } catch (err) {
-            console.error('Failed to parse message:', err, payload);
+            console.error('[ClaudeCodeSession] Failed to parse message:', err, payload);
           }
         }
 
@@ -703,6 +661,70 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
           setIsLoading(false);
           hasActiveSessionRef.current = false;
           isListeningRef.current = false; // Reset listening state
+
+          // PRAGMATIC FIX: Reload session from backend to ensure messages appear
+          // Try multiple approaches to get the session data
+          const sessionIdToLoad = currentSessionIdRef.current || currentSessionId || claudeSessionId;
+          console.log('[ClaudeCodeSession] processComplete - attempting reload, sessionId:', sessionIdToLoad);
+
+          // Approach 1: Try to load by session ID if we have it
+          if (sessionIdToLoad) {
+            try {
+              console.log('[ClaudeCodeSession] Trying getClaudeSessionOutput for:', sessionIdToLoad);
+              const output = await api.getClaudeSessionOutput(sessionIdToLoad);
+              if (output && output.trim()) {
+                const lines = output.trim().split('\n').filter(line => line.trim());
+                const loadedMessages: ClaudeStreamMessage[] = [];
+                for (const line of lines) {
+                  try {
+                    loadedMessages.push(JSON.parse(line) as ClaudeStreamMessage);
+                  } catch { /* skip */ }
+                }
+                if (loadedMessages.length > 0) {
+                  console.log('[ClaudeCodeSession] Loaded', loadedMessages.length, 'messages via session ID');
+                  setMessages(loadedMessages);
+                  setRawJsonlOutput(lines);
+                  setTimeout(() => {
+                    if (parentRef.current) {
+                      rowVirtualizer.scrollToIndex(loadedMessages.length - 1, { align: 'end', behavior: 'auto' });
+                    }
+                  }, 100);
+                  return; // Success, exit early
+                }
+              }
+            } catch (err) {
+              console.log('[ClaudeCodeSession] getClaudeSessionOutput failed:', err);
+            }
+          }
+
+          // Approach 2: Get latest session for this project and load its history
+          try {
+            console.log('[ClaudeCodeSession] Trying to get latest project session for:', projectPath);
+            const projectId = projectPath.replace(/[^a-zA-Z0-9]/g, '-');
+            const sessions = await api.getProjectSessions(projectId);
+            if (sessions && sessions.length > 0) {
+              // Get the most recent session
+              const latestSession = sessions[0]; // Sessions are typically sorted by date desc
+              console.log('[ClaudeCodeSession] Found latest session:', latestSession.id);
+              const history = await api.loadSessionHistory(latestSession.id, latestSession.project_id);
+              if (history && history.length > 0) {
+                const loadedMessages: ClaudeStreamMessage[] = history.map(entry => ({
+                  ...entry,
+                  type: entry.type || "assistant"
+                }));
+                console.log('[ClaudeCodeSession] Loaded', loadedMessages.length, 'messages via project sessions');
+                setMessages(loadedMessages);
+                setRawJsonlOutput(history.map(h => JSON.stringify(h)));
+                setTimeout(() => {
+                  if (parentRef.current) {
+                    rowVirtualizer.scrollToIndex(loadedMessages.length - 1, { align: 'end', behavior: 'auto' });
+                  }
+                }, 100);
+              }
+            }
+          } catch (err) {
+            console.error('[ClaudeCodeSession] Failed to load via project sessions:', err);
+          }
           
           // Track enhanced session stopped metrics when session completes
           if (effectiveSession && claudeSessionId) {
@@ -803,11 +825,15 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         });
 
         const genericCompleteUnlisten = await listen('claude-complete', (evt: any) => {
-          console.log('[ClaudeCodeSession] Received claude-complete (generic):', evt.payload);
+          console.log('[ClaudeCodeSession] >>> RECEIVED claude-complete event, success:', evt.payload);
+          if (!evt.payload) {
+            console.error('[ClaudeCodeSession] Claude process completed with FAILURE');
+            setError('Claude process exited unexpectedly. Check the console for details.');
+          }
           processComplete(evt.payload);
         });
 
-        // Store the generic unlisteners for now; they may be replaced later.
+        // Store the generic unlisteners - we use these throughout to avoid race conditions
         unlistenRefs.current = [genericOutputUnlisten, genericErrorUnlisten, genericCompleteUnlisten];
 
         // --------------------------------------------------------------------

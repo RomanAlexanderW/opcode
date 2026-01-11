@@ -619,6 +619,18 @@ fn compare_versions(a: &str, b: &str) -> Ordering {
 /// Helper function to create a Command with proper environment variables
 /// This ensures commands like Claude can find Node.js and other dependencies
 pub fn create_command_with_env(program: &str) -> Command {
+    // On Windows, .cmd and .bat files need to be run through cmd.exe
+    #[cfg(windows)]
+    let mut cmd = if program.to_lowercase().ends_with(".cmd") || program.to_lowercase().ends_with(".bat") {
+        info!("Windows batch file detected, using cmd.exe /C: {}", program);
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(program);
+        c
+    } else {
+        Command::new(program)
+    };
+
+    #[cfg(not(windows))]
     let mut cmd = Command::new(program);
 
     info!("Creating command for: {}", program);
